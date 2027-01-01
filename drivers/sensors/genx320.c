@@ -92,21 +92,22 @@ static genx_state_t genx = {};
 
 #define MASK_WORDS (ACTIVE_SENSOR_WIDTH / UINT32_T_BITS)
 
-// Pixel mask state, so CALIBRATE and SET_ROI don't erase each other.
-static uint32_t hot_mask[ACTIVE_SENSOR_HEIGHT][MASK_WORDS];   // 1 = hot pixel (from CALIBRATE)
-static int roi_x0 = 0, roi_y0 = 0;                            // ROI (from SET_ROI), full frame by default
+// ROI set by SET_ROI, full frame by default. Only the ROI is stored (16 bytes), not the
+// hot pixels: call SET_ROI first, then CALIBRATE, which disables "outside ROI OR hot".
+// Calling SET_ROI again afterwards clears the hot pixels: calibrate again.
+static int roi_x0 = 0, roi_y0 = 0;
 static int roi_x1 = ACTIVE_SENSOR_WIDTH, roi_y1 = ACTIVE_SENSOR_HEIGHT;
 
-// Bits to disable in row y: pixels outside the ROI OR hot pixels.
-static void mask_row(uint32_t y, uint32_t *bits) {
-    bool row_inside = ((int) y >= roi_y0) && ((int) y < roi_y1);
+static bool in_roi(uint32_t x, uint32_t y) {
+    return ((int) x >= roi_x0) && ((int) x < roi_x1) && ((int) y >= roi_y0) && ((int) y < roi_y1);
+}
+
+// Sets the bits of the pixels outside the ROI in row y.
+static void outside_roi_bits(uint32_t y, uint32_t *bits) {
     for (uint32_t x = 0; x < ACTIVE_SENSOR_WIDTH; x++) {
-        if (!(row_inside && ((int) x >= roi_x0) && ((int) x < roi_x1))) {
+        if (!in_roi(x, y)) {
             bits[x / UINT32_T_BITS] |= 1u << (x % UINT32_T_BITS);
         }
-    }
-    for (uint32_t i = 0; i < MASK_WORDS; i++) {
-        bits[i] |= hot_mask[y][i];
     }
 }
 
@@ -291,41 +292,46 @@ static int set_vflip(omv_csi_t *csi, int enable) {
 }
 
 static int disable_hot_pixels(omv_csi_t *csi, uint8_t *histogram, float sigma) {
-    // Compute average (float: with few events per pixel an integer mean and std are both 0)
+    // Statistics over the pixels inside the ROI only: the ones outside are disabled and
+    // read 0, which would pull the mean and std down. Floats: with few events per pixel
+    // an integer mean and std are both 0.
+    uint32_t n = (uint32_t) ((roi_x1 - roi_x0) * (roi_y1 - roi_y0));
+
+    // Compute average
     float avg = 0;
 
-    for (uint32_t i = 0; i < ACTIVE_SENSOR_SIZE; i++) {
-        avg += histogram[i];
+    for (int y = roi_y0; y < roi_y1; y++) {
+        for (int x = roi_x0; x < roi_x1; x++) {
+            avg += histogram[(y * ACTIVE_SENSOR_WIDTH) + x];
+        }
     }
 
-    avg /= ACTIVE_SENSOR_SIZE;
+    avg /= n;
 
     // Compute std
     float var = 0;
 
-    for (uint32_t i = 0; i < ACTIVE_SENSOR_SIZE; i++) {
-        float diff = histogram[i] - avg;
-        var += diff * diff;
+    for (int y = roi_y0; y < roi_y1; y++) {
+        for (int x = roi_x0; x < roi_x1; x++) {
+            float diff = histogram[(y * ACTIVE_SENSOR_WIDTH) + x] - avg;
+            var += diff * diff;
+        }
     }
 
-    float threshold = avg + (fast_sqrtf(var / ACTIVE_SENSOR_SIZE) * sigma);
+    float threshold = avg + (fast_sqrtf(var / n) * sigma);
     int ret = 0;
 
     for (uint32_t y = 0; y < ACTIVE_SENSOR_HEIGHT; y++) {
-        // Remember the hot pixels of this row
-        for (uint32_t i = 0; i < MASK_WORDS; i++) {
-            hot_mask[y][i] = 0;
-        }
+        // Row bits: outside the ROI OR hot (hot is only checked inside the ROI)
+        uint32_t bits[MASK_WORDS] = {};
+        outside_roi_bits(y, bits);
         for (uint32_t x = 0; x < ACTIVE_SENSOR_WIDTH; x++) {
-            if (histogram[(y * ACTIVE_SENSOR_WIDTH) + x] > threshold) {
-                hot_mask[y][x / UINT32_T_BITS] |= 1u << (x % UINT32_T_BITS);
+            if (in_roi(x, y) && (histogram[(y * ACTIVE_SENSOR_WIDTH) + x] > threshold)) {
+                bits[x / UINT32_T_BITS] |= 1u << (x % UINT32_T_BITS);
                 ret += 1;
             }
         }
 
-        // Write the row: outside the ROI OR hot
-        uint32_t bits[MASK_WORDS] = {};
-        mask_row(y, bits);
         write_mask_row(csi, y, bits);
 
         mp_printf(MP_PYTHON_PRINTER, "CSI: Calibrating - %d%%\n", ((y * 50) / ACTIVE_SENSOR_HEIGHT) + 50);
@@ -345,11 +351,12 @@ static int set_roi_window(omv_csi_t *csi, int rx, int ry, int rw, int rh) {
     roi_x1 = rx + rw;
     roi_y1 = ry + rh;
 
-    // Disabled = outside the ROI OR hot, so the hot pixels found by CALIBRATE stay off.
+    // Disable the pixels outside the ROI. This rewrites every row, so it clears the hot
+    // pixels of an earlier CALIBRATE: call SET_ROI first, then CALIBRATE.
     int disabled = 0;
     for (uint32_t y = 0; y < ACTIVE_SENSOR_HEIGHT; y++) {
         uint32_t bits[MASK_WORDS] = {};
-        mask_row(y, bits);
+        outside_roi_bits(y, bits);
         disabled += write_mask_row(csi, y, bits);
     }
 
@@ -755,8 +762,7 @@ static int post_process_event(omv_csi_t *csi, image_t *image, uint32_t flags) {
 
 static int set_active_mode(omv_csi_t *csi, genx320_mode_t mode, int framesize) {
     genx_state_t *genx = csi->priv;
-    // The sensor init below clears the pixel mask, so forget the saved one too.
-    memset(hot_mask, 0, sizeof(hot_mask));
+    // The sensor init below clears the pixel mask, so forget the saved ROI too.
     roi_x0 = 0; roi_y0 = 0; roi_x1 = ACTIVE_SENSOR_WIDTH; roi_y1 = ACTIVE_SENSOR_HEIGHT;
 
     if (genx->issd) {
