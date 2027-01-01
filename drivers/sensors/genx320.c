@@ -90,6 +90,53 @@ typedef struct genx_state {
 
 static genx_state_t genx = {};
 
+#define MASK_WORDS (ACTIVE_SENSOR_WIDTH / UINT32_T_BITS)
+
+// Pixel mask state, so CALIBRATE and SET_ROI don't erase each other.
+static uint32_t hot_mask[ACTIVE_SENSOR_HEIGHT][MASK_WORDS];   // 1 = hot pixel (from CALIBRATE)
+static int roi_x0 = 0, roi_y0 = 0;                            // ROI (from SET_ROI), full frame by default
+static int roi_x1 = ACTIVE_SENSOR_WIDTH, roi_y1 = ACTIVE_SENSOR_HEIGHT;
+
+// Bits to disable in row y: pixels outside the ROI OR hot pixels.
+static void mask_row(uint32_t y, uint32_t *bits) {
+    bool row_inside = ((int) y >= roi_y0) && ((int) y < roi_y1);
+    for (uint32_t x = 0; x < ACTIVE_SENSOR_WIDTH; x++) {
+        if (!(row_inside && ((int) x >= roi_x0) && ((int) x < roi_x1))) {
+            bits[x / UINT32_T_BITS] |= 1u << (x % UINT32_T_BITS);
+        }
+    }
+    for (uint32_t i = 0; i < MASK_WORDS; i++) {
+        bits[i] |= hot_mask[y][i];
+    }
+}
+
+// Writes row y of the sensor's pixel mask: 1-bits disabled, the rest enabled.
+// Same register sequence the original code used. Returns the disabled count of the row.
+static int write_mask_row(omv_csi_t *csi, uint32_t y, const uint32_t *bits) {
+    uint32_t offset = y / UINT32_T_BITS;
+    int n = 0;
+
+    // Reset all blocks
+    for (uint32_t i = 0; i < MASK_WORDS; i++) {
+        psee_write_ROI_X(csi, i * sizeof(uint32_t), 0);
+    }
+    // Select line
+    psee_write_ROI_Y(csi, offset * sizeof(uint32_t), 1 << (y % UINT32_T_BITS));
+    // Trigger shadow
+    psee_write_ROI_CTRL(csi, ROI_CTRL_PX_SW_RSTN | ROI_CTRL_TD_SHADOW_TRIGGER);
+    // Write x values to disable
+    for (uint32_t i = 0; i < MASK_WORDS; i++) {
+        psee_write_ROI_X(csi, i * sizeof(uint32_t), bits[i]);
+        n += __builtin_popcount(bits[i]);
+    }
+    // Activate block, then disable roi block
+    psee_write_ROI_CTRL(csi, ROI_CTRL_PX_SW_RSTN | ROI_CTRL_TD_SHADOW_TRIGGER | ROI_CTRL_TD_EN);
+    psee_write_ROI_CTRL(csi, ROI_CTRL_PX_SW_RSTN);
+    psee_write_ROI_Y(csi, offset * sizeof(uint32_t), 0);
+
+    return n;
+}
+
 static int set_active_mode(omv_csi_t *csi, genx320_mode_t mode, int framesize);
 
 static int reset(omv_csi_t *csi) {
@@ -244,8 +291,8 @@ static int set_vflip(omv_csi_t *csi, int enable) {
 }
 
 static int disable_hot_pixels(omv_csi_t *csi, uint8_t *histogram, float sigma) {
-    // Compute average
-    int32_t avg = 0;
+    // Compute average (float: with few events per pixel an integer mean and std are both 0)
+    float avg = 0;
 
     for (uint32_t i = 0; i < ACTIVE_SENSOR_SIZE; i++) {
         avg += histogram[i];
@@ -254,50 +301,32 @@ static int disable_hot_pixels(omv_csi_t *csi, uint8_t *histogram, float sigma) {
     avg /= ACTIVE_SENSOR_SIZE;
 
     // Compute std
-    int64_t std = 0;
+    float var = 0;
 
     for (uint32_t i = 0; i < ACTIVE_SENSOR_SIZE; i++) {
-        int32_t diff = histogram[i] - avg;
-        std += diff * diff;
+        float diff = histogram[i] - avg;
+        var += diff * diff;
     }
 
-    std = fast_sqrtf(std / ((float) ACTIVE_SENSOR_SIZE));
-
-    int32_t threshold = fast_roundf(avg + (std * sigma));
+    float threshold = avg + (fast_sqrtf(var / ACTIVE_SENSOR_SIZE) * sigma);
     int ret = 0;
 
     for (uint32_t y = 0; y < ACTIVE_SENSOR_HEIGHT; y++) {
-        // Reset all blocks
-        for (uint32_t i = 0; i < (ACTIVE_SENSOR_WIDTH / UINT32_T_BITS); i++) {
-            psee_write_ROI_X(csi, i * sizeof(uint32_t), 0);
+        // Remember the hot pixels of this row
+        for (uint32_t i = 0; i < MASK_WORDS; i++) {
+            hot_mask[y][i] = 0;
         }
-
-        // Select line
-        uint32_t offset = y / UINT32_T_BITS;
-        psee_write_ROI_Y(csi, offset * sizeof(uint32_t), 1 << (y % UINT32_T_BITS));
-
-        // Trigger shadow
-        psee_write_ROI_CTRL(csi, ROI_CTRL_PX_SW_RSTN | ROI_CTRL_TD_SHADOW_TRIGGER);
-
-        uint32_t tmp[ACTIVE_SENSOR_WIDTH / UINT32_T_BITS] = {};
         for (uint32_t x = 0; x < ACTIVE_SENSOR_WIDTH; x++) {
             if (histogram[(y * ACTIVE_SENSOR_WIDTH) + x] > threshold) {
-                tmp[x / UINT32_T_BITS] |= 1 << (x % UINT32_T_BITS);
+                hot_mask[y][x / UINT32_T_BITS] |= 1u << (x % UINT32_T_BITS);
                 ret += 1;
             }
         }
 
-        // Write x values to disable
-        for (uint32_t i = 0; i < (ACTIVE_SENSOR_WIDTH / UINT32_T_BITS); i++) {
-            psee_write_ROI_X(csi, i * sizeof(uint32_t), tmp[i]);
-        }
-
-        // Activate block
-        psee_write_ROI_CTRL(csi, ROI_CTRL_PX_SW_RSTN | ROI_CTRL_TD_SHADOW_TRIGGER | ROI_CTRL_TD_EN);
-
-        // Disable roi block
-        psee_write_ROI_CTRL(csi, ROI_CTRL_PX_SW_RSTN);
-        psee_write_ROI_Y(csi, offset * sizeof(uint32_t), 0);
+        // Write the row: outside the ROI OR hot
+        uint32_t bits[MASK_WORDS] = {};
+        mask_row(y, bits);
+        write_mask_row(csi, y, bits);
 
         mp_printf(MP_PYTHON_PRINTER, "CSI: Calibrating - %d%%\n", ((y * 50) / ACTIVE_SENSOR_HEIGHT) + 50);
     }
@@ -306,43 +335,22 @@ static int disable_hot_pixels(omv_csi_t *csi, uint8_t *histogram, float sigma) {
 }
 
 static int set_roi_window(omv_csi_t *csi, int rx, int ry, int rw, int rh) {
-    int x0 = rx, x1 = rx + rw;
-    int y0 = ry, y1 = ry + rh;
-    int disabled = 0;
-
-    if ((rw <= 0) || (rh <= 0) || (x0 < 0) || (y0 < 0) ||
-        (x1 > ACTIVE_SENSOR_WIDTH) || (y1 > ACTIVE_SENSOR_HEIGHT)) {
+    if ((rw <= 0) || (rh <= 0) || (rx < 0) || (ry < 0) ||
+        (rx + rw > ACTIVE_SENSOR_WIDTH) || (ry + rh > ACTIVE_SENSOR_HEIGHT)) {
         return -1;
     }
 
+    roi_x0 = rx;
+    roi_y0 = ry;
+    roi_x1 = rx + rw;
+    roi_y1 = ry + rh;
+
+    // Disabled = outside the ROI OR hot, so the hot pixels found by CALIBRATE stay off.
+    int disabled = 0;
     for (uint32_t y = 0; y < ACTIVE_SENSOR_HEIGHT; y++) {
-        for (uint32_t i = 0; i < (ACTIVE_SENSOR_WIDTH / UINT32_T_BITS); i++) {
-            psee_write_ROI_X(csi, i * sizeof(uint32_t), 0);
-        }
-
-        uint32_t offset = y / UINT32_T_BITS;
-        psee_write_ROI_Y(csi, offset * sizeof(uint32_t), 1 << (y % UINT32_T_BITS));
-
-        psee_write_ROI_CTRL(csi, ROI_CTRL_PX_SW_RSTN | ROI_CTRL_TD_SHADOW_TRIGGER);
-
-        uint32_t tmp[ACTIVE_SENSOR_WIDTH / UINT32_T_BITS] = {};
-        bool row_inside = ((y >= (uint32_t) y0) && (y < (uint32_t) y1));
-
-        for (uint32_t x = 0; x < ACTIVE_SENSOR_WIDTH; x++) {
-            bool inside = row_inside && (x >= (uint32_t) x0) && (x < (uint32_t) x1);
-            if (!inside) {
-                tmp[x / UINT32_T_BITS] |= 1 << (x % UINT32_T_BITS);
-                disabled += 1;
-            }
-        }
-
-        for (uint32_t i = 0; i < (ACTIVE_SENSOR_WIDTH / UINT32_T_BITS); i++) {
-            psee_write_ROI_X(csi, i * sizeof(uint32_t), tmp[i]);
-        }
-
-        psee_write_ROI_CTRL(csi, ROI_CTRL_PX_SW_RSTN | ROI_CTRL_TD_SHADOW_TRIGGER | ROI_CTRL_TD_EN);
-        psee_write_ROI_CTRL(csi, ROI_CTRL_PX_SW_RSTN);
-        psee_write_ROI_Y(csi, offset * sizeof(uint32_t), 0);
+        uint32_t bits[MASK_WORDS] = {};
+        mask_row(y, bits);
+        disabled += write_mask_row(csi, y, bits);
     }
 
     return disabled;
@@ -747,6 +755,9 @@ static int post_process_event(omv_csi_t *csi, image_t *image, uint32_t flags) {
 
 static int set_active_mode(omv_csi_t *csi, genx320_mode_t mode, int framesize) {
     genx_state_t *genx = csi->priv;
+    // The sensor init below clears the pixel mask, so forget the saved one too.
+    memset(hot_mask, 0, sizeof(hot_mask));
+    roi_x0 = 0; roi_y0 = 0; roi_x1 = ACTIVE_SENSOR_WIDTH; roi_y1 = ACTIVE_SENSOR_HEIGHT;
 
     if (genx->issd) {
         psee_sensor_stop(csi, genx->issd);
